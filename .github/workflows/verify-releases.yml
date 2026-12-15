@@ -1,0 +1,73 @@
+name: Verify public distribution
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'ABritishGameDev/inertis-creator-suite-releases' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check distribution files and published checksums
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, urllib.request
+          from pathlib import Path
+          repo = 'ABritishGameDev/inertis-creator-suite-releases'
+          api = 'https://api.github.com/repos/' + repo
+          # Anonymous requests only. No access to drafts, private builds or source.
+          def get(path):
+              with urllib.request.urlopen(api + path, timeout=30) as response:
+                  return json.load(response)
+
+          tree = get('/git/trees/main?recursive=1')
+          allowed = {'README.md', 'LICENSE', 'LICENSE.md', 'THIRD_PARTY_NOTICES.txt',
+                     '.github/workflows/verify-releases.yml'}
+          if tree['truncated'] or any(e['type'] != 'tree' and e['path'] not in allowed for e in tree['tree']):
+              raise SystemExit('Unexpected repository contents. Review the distribution file list.')
+          print('Distribution repository file check passed.')
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          if os.environ['GITHUB_EVENT_NAME'] == 'release':
+              releases = [get('/releases/' + str(int(event['release']['id'])))]
+          else:
+              releases = get('/releases?per_page=1')
+          if not releases:
+              print('No public releases to verify yet.')
+
+          for release in releases:
+              tag = release['tag_name']
+              match = re.fullmatch(r'(preview-)?v([0-9]+(?:\.[0-9]+){3})', tag)
+              if release['draft'] or not match or bool(match[1]) != release['prerelease']:
+                  raise SystemExit('Invalid version or channel.')
+              name = 'InertisCreatorSuite-' + match[2] + ('-preview' if match[1] else '') + '-Setup.exe'
+              assets = {a['name']: a for a in release['assets'] if a['state'] == 'uploaded'}
+              required = {name, 'SHA256SUMS.txt', 'THIRD_PARTY_NOTICES.txt'}
+              if not required.issubset(assets) or any(k.endswith('.exe') and k != name for k in assets):
+                  raise SystemExit('Missing required files or unexpected installer.')
+              base = 'https://github.com/' + repo + '/releases/download/' + tag + '/'
+              for key in required:
+                  if assets[key]['browser_download_url'] != base + key or not 0 < assets[key]['size'] < 2**31:
+                      raise SystemExit('Unexpected asset URL or size.')
+              with urllib.request.urlopen(base+'SHA256SUMS.txt', timeout=30) as f:
+                  checksum = f.read(4097).decode('ascii').strip()
+              digest = hashlib.sha256()
+              size = 0
+              with urllib.request.urlopen(base+name, timeout=90) as f:
+                  while chunk := f.read(1024*1024):
+                      size += len(chunk)
+                      if size > assets[name]['size']:
+                          raise SystemExit('Oversize download.')
+                      digest.update(chunk)
+              if (size != assets[name]['size'] or checksum != digest.hexdigest()+'  '+name
+                      or assets[name]['digest'] != 'sha256:'+digest.hexdigest()):
+                  raise SystemExit('Installer checksum or size mismatch.')
+              print('Verified the public installer and checksum for', tag)
+          PY
