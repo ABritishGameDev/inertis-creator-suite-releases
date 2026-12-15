@@ -17,16 +17,29 @@ jobs:
     steps:
       - name: Check distribution files and published checksums
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, re, urllib.request
+          import hashlib, http.client, json, os, re, urllib.request
           from pathlib import Path
           repo = 'ABritishGameDev/inertis-creator-suite-releases'
-          api = 'https://api.github.com/repos/' + repo
-          # Anonymous requests only. No access to drafts, private builds or source.
+          # The job's read-only public-repository token stays on api.github.com.
+          # Download links below are public and use no authorization header.
           def get(path):
-              with urllib.request.urlopen(api + path, timeout=30) as response:
+              conn = http.client.HTTPSConnection('api.github.com', timeout=30)
+              try:
+                  conn.request('GET', '/repos/'+repo+path, headers={
+                      'User-Agent': 'Inertis-Release-Verification',
+                      'Authorization': 'Bearer '+os.environ['GH_TOKEN'],
+                      'Accept': 'application/vnd.github+json',
+                  })
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      raise SystemExit(f'GitHub API returned {response.status}')
                   return json.load(response)
+              finally:
+                  conn.close()
 
           tree = get('/git/trees/main?recursive=1')
           allowed = {'README.md', 'LICENSE', 'LICENSE.md', 'THIRD_PARTY_NOTICES.txt',
@@ -38,7 +51,7 @@ jobs:
           if os.environ['GITHUB_EVENT_NAME'] == 'release':
               releases = [get('/releases/' + str(int(event['release']['id'])))]
           else:
-              releases = get('/releases?per_page=1')
+              releases = [r for r in get('/releases?per_page=100') if not r['draft']][:1]
           if not releases:
               print('No public releases to verify yet.')
 
